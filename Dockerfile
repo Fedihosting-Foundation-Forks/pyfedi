@@ -17,6 +17,10 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=pip-py313-slim \
 RUN --mount=type=cache,target=/root/.cache/pip,id=pip-py313-slim \
     pip install gunicorn
 
+# dd integration, should be before copying files to allow layer caching/reuse
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip3 install ddtrace
+
 FROM python:3.13-slim AS runtime
 
 ARG TARGETARCH
@@ -67,3 +71,15 @@ LABEL org.opencontainers.image.description="A Lemmy/Mbin alternative written in 
 HEALTHCHECK --interval=60s --retries=2 --timeout=10s CMD curl -ILfSs http://localhost:5000/health >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]
+
+# keep dd integration customization below this to minimize conflicts if possible
+
+ARG DD_VERSION=dev
+ARG DD_GIT_REPOSITORY_URL=unknown
+ARG DD_GIT_COMMIT_SHA=unknown
+
+ENV DD_SERVICE piefed
+ENV DD_VERSION ${DD_VERSION}
+ENV DD_GIT_REPOSITORY_URL=${DD_GIT_REPOSITORY_URL}
+ENV DD_GIT_COMMIT_SHA=${DD_GIT_COMMIT_SHA}
+ENV DD_LOGS_INJECTION=true

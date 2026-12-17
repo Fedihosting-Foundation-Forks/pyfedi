@@ -818,7 +818,7 @@ def process_inbox_request(request_json, store_ap_json):
                 actor_id = request_json['actor']
                 if isinstance(actor_id, dict):  # Discourse does this
                     actor_id = actor_id['id']
-                feed = community = user = None
+                feed = community = user = blocklist = None
                 if actor_id and actor_id.startswith('https://s.rimu.geek.nz'):
                     pass    # just here to set breakpoints on, during testing. remove before commit
                 if request_json['type'] == 'Announce' or request_json['type'] == 'Accept' or request_json['type'] == 'Reject':
@@ -826,8 +826,10 @@ def process_inbox_request(request_json, store_ap_json):
                     if not community:
                         feed = find_actor_or_create_cached(actor_id, feed_only=True, create_if_not_found=False)
                         if not feed:
-                            user = find_actor_or_create_cached(actor_id, create_if_not_found=False)
-                    if not community and not feed and not user:
+                            blocklist = session.query(Blocklist).filter_by(ap_profile_id=actor_id.lower()).first()
+                            if not blocklist:
+                                user = find_actor_or_create_cached(actor_id, create_if_not_found=False)
+                    if not community and not feed and not user and not blocklist:
                         log_incoming_ap(id, APLOG_ANNOUNCE, APLOG_FAILURE, saved_json, 'Actor was not a user, feed or a community')
                         return
                 else:
@@ -885,6 +887,11 @@ def process_inbox_request(request_json, store_ap_json):
                     if not feed:
                         user = find_actor_or_create_cached(request_json['object']['actor'])
                         if user and isinstance(user, User):
+                            if user.is_local():
+                                # resolved after canonicalization, so this catches uppercase-host,
+                                # {"id": ...} and bare-name spellings of local actors too
+                                log_incoming_ap(id, APLOG_ANNOUNCE, APLOG_FAILURE, saved_json, 'Announced activity claimed a local actor')
+                                return
                             if user.banned:
                                 log_incoming_ap(id, APLOG_ANNOUNCE, APLOG_FAILURE, saved_json, f'{user.ap_id} is banned')
                                 return
@@ -898,6 +905,10 @@ def process_inbox_request(request_json, store_ap_json):
                     # core_activity is checked for its Type, but the original request_json is sometimes passed to any other functions
                     announced = True
                     core_activity = request_json['object']
+                    # The announcing community may only vouch for content in that community
+                    if announced_content_not_in_announcing_community(community, core_activity):
+                        log_incoming_ap(id, APLOG_ANNOUNCE, APLOG_FAILURE, saved_json, 'Announced activity content is not in the announcing community')
+                        return
                 else:
                     announced = False
                     core_activity = request_json
@@ -1606,6 +1617,10 @@ def process_inbox_request(request_json, store_ap_json):
                     if 'target' in core_activity:
                         target = core_activity['target']
                         if target.count('/') < 4:  # site ban
+                            if announced:
+                                # legitimate site bans are sent directly, not Announced
+                                log_incoming_ap(id, APLOG_USERBAN, APLOG_FAILURE, saved_json, 'Announced site bans are not accepted')
+                                return
                             if not blocker.is_instance_admin():
                                 log_incoming_ap(id, APLOG_USERBAN, APLOG_FAILURE, saved_json, 'Does not have permission')
                                 return
@@ -1614,17 +1629,51 @@ def process_inbox_request(request_json, store_ap_json):
                                 log_incoming_ap(id, APLOG_USERBAN, APLOG_MONITOR, request_json,
                                                 'Remote Admin in banning one of our users from their site')
                                 return
+                            auto_ban = False
                             if blocked.instance_id != blocker.instance_id:
+                                reason = shorten_string(core_activity['summary'], 255) if 'summary' in core_activity else ''
+                                add_to_modlog('ban_user', actor=blocker, target_user=blocked, reason=reason,
+                                              link_text=blocked.display_name(), link=f'u/{blocked.link()}',
+                                              remove_data=core_activity.get('removeData'))
                                 log_incoming_ap(id, APLOG_USERBAN, APLOG_MONITOR, request_json,
                                                 'Remote Admin is banning a user of a different instance from their site')
-                                return
+
+                                # Auto ban - see /admin/user/auto_ban
+                                accept_ban = False
+                                if blocker.instance_id in get_setting('auto_ban_instances', []):
+                                    if get_setting('auto_ban_instances_keywords', '').strip() == '':    # if no keywords specified, accept all bans
+                                        accept_ban = True
+                                    else:
+                                        for kw in get_setting('auto_ban_instances_keywords', '').split('\n'):
+                                            if kw.strip() != '' and kw.strip() in reason.lower():
+                                                accept_ban = True
+                                                break
+                                if not accept_ban:
+                                    return
+                                auto_ban = True
 
                             if not already_banned:
                                 blocked.banned = True
                                 if 'expires' in core_activity:
-                                    blocked.ban_until = core_activity['expires']
+                                    blocked.banned_until = core_activity['expires']
                                 elif 'endTime' in core_activity:
-                                    blocked.ban_until = core_activity['endTime']
+                                    blocked.banned_until = core_activity['endTime']
+                                session.commit()
+
+                            if auto_ban and not already_banned:
+                                # Record which instance's ban triggered this, so a later Undo from that instance can reverse it
+                                existing_ban = session.query(InstanceBan).filter_by(user_id=blocked.id,
+                                                                                    instance_id=blocker.instance_id).first()
+                                marker = existing_ban or InstanceBan(user_id=blocked.id, instance_id=blocker.instance_id)
+                                marker.auto_ban = True
+                                if 'expires' in core_activity:
+                                    marker.banned_until = core_activity['expires']
+                                elif 'endTime' in core_activity:
+                                    marker.banned_until = core_activity['endTime']
+                                else:
+                                    marker.banned_until = None
+                                if not existing_ban:
+                                    session.add(marker)
                                 session.commit()
 
                             if remove_data:
@@ -1811,6 +1860,10 @@ def process_inbox_request(request_json, store_ap_json):
                         # (no removeData field in an undo/ban - cannot restore without knowing if deletion was part of ban, or different moderator action)
                         target = core_activity['object']['target']
                         if target.count('/') < 4:  # undo of site ban
+                            if announced:
+                                # legitimate site unbans are sent directly, not Announced
+                                log_incoming_ap(id, APLOG_USERBAN, APLOG_FAILURE, saved_json, 'Announced site unbans are not accepted')
+                                return
                             if not unblocker.is_instance_admin():
                                 log_incoming_ap(id, APLOG_USERBAN, APLOG_FAILURE, saved_json, 'Does not have permission')
                                 return
@@ -2775,7 +2828,7 @@ def feed_moderators_route(actor):
     else:
         feed: Feed = db.session.query(Feed).filter_by(name=actor.lower(), ap_id=None).first()
     if feed is not None:
-        # currently feeds only have the one owner, but lets make this a list in case we want to 
+        # currently feeds only have the one owner, but lets make this a list in case we want to
         # expand that in the future
         moderators = [db.session.query(User).get(feed.user_id)]
         moderators_data = {

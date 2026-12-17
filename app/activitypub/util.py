@@ -15,7 +15,7 @@ import boto3
 import httpx
 import pillow_jxl
 from PIL import Image, ImageOps
-from flask import current_app, request, g, url_for, json
+from flask import current_app, request, g, url_for, json, jsonify
 from flask_babel import _, force_locale, gettext
 from furl import furl
 from redis.exceptions import LockNotOwnedError
@@ -4231,23 +4231,6 @@ def object_has_missing_fields(object):
     if 'type' in object and object['type'] == 'OrderedCollection':
         return False
     return not 'id' in object or not 'type' in object or not 'actor' in object or not 'object' in object
-
-
-def _local_blocklist_or_404(actor: str) -> Blocklist:
-    actor = actor.strip().lower()
-    if '@' in actor:
-        abort(400)  # don't provide activitypub info for remote blocklists
-    blocklist = db.session.query(Blocklist).filter_by(machine_name=actor, ap_id=None).first()
-    if blocklist is None:
-        abort(404)
-    return blocklist
-
-
-def _activitypub_response(data, max_age=10):
-    resp = jsonify(data)
-    resp.content_type = 'application/activity+json'
-    resp.headers.set('Cache-Control', f'public, max-age={max_age}')
-    return resp
 
 
 def announced_content_not_in_announcing_community(community: Community, activity):

@@ -18,10 +18,11 @@ from app.activitypub.util import users_total, active_half_year, active_month, lo
     process_report, ensure_domains_match, resolve_remote_post, refresh_community_profile, \
     comment_model_to_json, restore_post_or_comment, ban_user, unban_user, \
     log_incoming_ap, find_community, site_ban_remove_data, community_ban_remove_data, verify_object_from_source, \
-    post_replies_for_ap, is_vote, find_instance_id, resolve_remote_post_from_search, proactively_delete_content, \
-    process_quote_boost, object_has_missing_fields, find_microblogging_community, process_microblog_announce
+    post_replies_for_ap, is_vote, resolve_remote_post_from_search, proactively_delete_content, \
+    process_quote_boost, object_has_missing_fields, find_microblogging_community, process_microblog_announce, \
+    announced_content_not_in_announcing_community
 from app.community.routes import show_community
-from app.community.util import send_to_remote_instance, send_to_remote_instance_fast
+from app.community.util import send_to_remote_instance_fast
 from app.constants import *
 from app.feed.routes import show_feed
 from app.models import User, Community, CommunityJoinRequest, CommunityMember, CommunityBan, ActivityPubLog, Post, \
@@ -818,7 +819,7 @@ def process_inbox_request(request_json, store_ap_json):
                 actor_id = request_json['actor']
                 if isinstance(actor_id, dict):  # Discourse does this
                     actor_id = actor_id['id']
-                feed = community = user = blocklist = None
+                feed = community = user = None
                 if actor_id and actor_id.startswith('https://s.rimu.geek.nz'):
                     pass    # just here to set breakpoints on, during testing. remove before commit
                 if request_json['type'] == 'Announce' or request_json['type'] == 'Accept' or request_json['type'] == 'Reject':
@@ -826,10 +827,8 @@ def process_inbox_request(request_json, store_ap_json):
                     if not community:
                         feed = find_actor_or_create_cached(actor_id, feed_only=True, create_if_not_found=False)
                         if not feed:
-                            blocklist = session.query(Blocklist).filter_by(ap_profile_id=actor_id.lower()).first()
-                            if not blocklist:
-                                user = find_actor_or_create_cached(actor_id, create_if_not_found=False)
-                    if not community and not feed and not user and not blocklist:
+                            user = find_actor_or_create_cached(actor_id, create_if_not_found=False)
+                    if not community and not feed and not user:
                         log_incoming_ap(id, APLOG_ANNOUNCE, APLOG_FAILURE, saved_json, 'Actor was not a user, feed or a community')
                         return
                 else:
